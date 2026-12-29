@@ -105,6 +105,10 @@ inline void launch_mult_for_each_n(size_t n_subwarps, Functor functor,
     const size_t n_threads = n_subwarps * SW;
     const size_t grid = (n_threads + BS - 1) / BS;
     mult_for_each_n_kernel<Functor><<<grid, BS, 0, stream>>>(n_threads, functor);
+    // Fail loudly on a rejected launch (e.g. grid*BS reaching 2^32, which
+    // ROCm HIP rejects with cudaErrorInvalidConfiguration) instead of
+    // silently applying an incomplete Hamiltonian multiplication.
+    SBD_CHECK_CUDA(cudaGetLastError());
 }
 
 template <typename ElemT>

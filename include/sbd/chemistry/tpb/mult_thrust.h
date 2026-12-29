@@ -92,7 +92,8 @@ namespace sbd
 //   rank  — MPI rank index within the h communicator
 //   size_h — total ranks in the h communicator
 //   chunk  — per-rank work count (= n passed to launch_tpb_for_each_n)
-//   offset — base index for this chunk (host iterates over chunks when n > INT_MAX*BS)
+//   offset — base index for this chunk (host iterates over chunks when n
+//            exceeds the per-launch item bound in launch_tpb_for_each_n)
 template <typename Functor>
 __global__ __launch_bounds__(Functor::BlockSize, Functor::MinBlocksPerSM)
 void tpb_for_each_n_kernel(size_t n, Functor functor,
@@ -120,16 +121,25 @@ inline void launch_tpb_for_each_n(size_t n, Functor functor,
 {
     if (n == 0) return;
     constexpr size_t BS = Functor::BlockSize;
-    // When n > INT_MAX*BS, split into sequential per-chunk kernel calls so each
-    // launch fits within CUDA's 2^31-1 grid-x limit while keeping fully
-    // sequential (non-strided) memory access within each chunk.
+    // Split into sequential per-chunk kernel calls so each launch fits both
+    // CUDA's 2^31-1 grid-x limit and HIP's total-thread limit. ROCm HIP
+    // rejects a launch whose grid*blockDim reaches 2^32 with
+    // cudaErrorInvalidConfiguration even when grid.x is far below 2^31
+    // (verified on gfx936: grid=67108864 with BS=64 is rejected while
+    // 67108863 succeeds). Bound items per chunk by
+    // floor(UINT_MAX/BS)*BS so that grid*BS <= UINT_MAX always holds.
+    // Launch and synchronization errors are checked: silently continuing
+    // after a rejected launch would apply a Hamiltonian with an entire
+    // task (e.g. the alpha-beta term) missing.
     constexpr size_t MAX_GRID = (size_t)INT_MAX;
-    for (size_t offset = 0; offset < n; offset += MAX_GRID * BS) {
-        const size_t this_n = std::min(n - offset, MAX_GRID * BS);
+    constexpr size_t MAX_ITEMS = std::min(MAX_GRID * BS, ((size_t)UINT_MAX / BS) * BS);
+    for (size_t offset = 0; offset < n; offset += MAX_ITEMS) {
+        const size_t this_n = std::min(n - offset, MAX_ITEMS);
         const size_t grid = (this_n + BS - 1) / BS;
         tpb_for_each_n_kernel<Functor><<<grid, BS, 0, stream>>>(n, functor, rank, size_h, chunk, offset);
+        SBD_CHECK_CUDA(cudaGetLastError());
     }
-    cudaStreamSynchronize(stream);
+    SBD_CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
 template <typename ElemT>
